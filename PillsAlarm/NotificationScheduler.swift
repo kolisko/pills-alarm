@@ -103,7 +103,10 @@ final class NotificationScheduler: ObservableObject {
     }
 
     func setAlarmsEnabled(_ enabled: Bool, store: MedicationStore) async {
-        await setAlarmsEnabled(enabled) { self.makeUpcomingDoseAlarmGroups(store: store) }
+        try? await setAlarmsEnabledAndWait(enabled) {
+            try await store.ensurePlansLoaded()
+            return self.makeUpcomingDoseAlarmGroups(store: store)
+        }
     }
 
     func setAlarmsEnabled(
@@ -175,6 +178,12 @@ final class NotificationScheduler: ObservableObject {
     }
 
     func rescheduleUpcomingDoses(store: MedicationStore) {
+        guard !alarmsEnabled || store.hasLoadedAlarmPlans else {
+            lastSchedulingError = AlarmControlError.plansUnavailable.localizedDescription
+            AlarmControlDiagnostics.record(.schedulingFailed,
+                fields: ["reason": "plansUnavailable", "loadState": store.loadState.diagnosticName], always: true)
+            return
+        }
         rescheduleAlarmGroups(alarmsEnabled ? makeUpcomingDoseAlarmGroups(store: store) : [])
     }
 
@@ -182,7 +191,7 @@ final class NotificationScheduler: ObservableObject {
     func rescheduleAlarmGroups(_ alarmGroups: [ScheduledDoseAlarmGroup]) -> Task<Void, Error> {
         removeLegacyNotifications()
         return enqueueOperation {
-            AlarmControlDiagnostics.record(.schedulingBegin, fields: ["enabled": "\(self.alarmsEnabled)", "groups": "\(alarmGroups.count)"])
+            AlarmControlDiagnostics.record(.schedulingBegin, fields: ["enabled": "\(self.alarmsEnabled)", "groups": "\(alarmGroups.count)"], always: true)
             guard self.alarmsEnabled else {
                 try self.cancelAllAlarmKitAlarms()
                 self.lastScheduledCount = 0
@@ -304,15 +313,14 @@ final class NotificationScheduler: ObservableObject {
                     self.lastSchedulingDate = Date()
                     self.lastSchedulingError = nil
                 }
-                if AlarmControlDiagnostics.attemptID != nil {
-                    AlarmControlDiagnostics.record(.schedulingEnd, fields: ["operation": id.uuidString,
-                        "isCurrent": "\(self.operationID == id)", "enabled": "\(self.alarmsEnabled)",
-                        "scheduledCount": "\(self.lastScheduledCount)",
-                        "systemCount": "\((try? self.alarmClient.alarms().count).map(String.init) ?? "unavailable")"])
-                }
+                AlarmControlDiagnostics.record(.schedulingEnd, fields: ["operation": id.uuidString,
+                    "isCurrent": "\(self.operationID == id)", "enabled": "\(self.alarmsEnabled)",
+                    "scheduledCount": "\(self.lastScheduledCount)",
+                    "systemCount": "\((try? self.alarmClient.alarms().count).map(String.init) ?? "unavailable")"], always: true)
             } catch {
                 AlarmControlDiagnostics.record(error is CancellationError ? .schedulingCancelled : .schedulingFailed,
-                    fields: ["operation": id.uuidString, "error": AlarmControlDiagnostics.errorCode(error)])
+                    fields: ["operation": id.uuidString, "error": AlarmControlDiagnostics.errorCode(error),
+                        "systemCount": "\((try? self.alarmClient.alarms().count).map(String.init) ?? "unavailable")"], always: true)
                 if !(error is CancellationError), self.operationID == id {
                     self.lastScheduledCount = (try? self.alarmClient.alarms().filter { $0.id != Self.alarmKitTestID }.count) ?? 0
                     self.lastSchedulingDate = Date()
@@ -370,34 +378,87 @@ final class NotificationScheduler: ObservableObject {
     private func scheduleAlarmKitAlarms(_ alarmGroups: [ScheduledDoseAlarmGroup]) async throws -> Int {
         lastSoundWarning = nil
         let alarms = try alarmClient.alarms()
-        try cancelAlarms(alarms.filter { $0.id != Self.alarmKitTestID })
-        let preservedTestInfo = loadAlarmKitInfo().filter { info in
-            info.id == Self.alarmKitTestID && alarms.contains { $0.id == info.id }
+        var targets: [Date: (title: String, body: String)] = [:]
+        for group in alarmGroups {
+            guard targets.updateValue(Self.content(for: group), forKey: group.scheduledDate) == nil else {
+                throw AlarmSchedulingError.duplicateAlarmDate
+            }
         }
-        var storedInfo = preservedTestInfo
-        var scheduledIDs: [UUID] = []
-        do {
-            for group in alarmGroups {
-                try checkSchedulingAllowed()
-                let content = Self.content(for: group)
+        var remaining = Dictionary(alarms.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        var stored = Dictionary(loadAlarmKitInfo().filter { remaining[$0.id] != nil }.map { ($0.id, $0) },
+                                uniquingKeysWith: { _, last in last })
+        saveAlarmKitInfo(Array(stored.values))
+        func cancel(_ alarm: AlarmKitAlarm) throws {
+            try alarmClient.cancel(id: alarm.id)
+            remaining.removeValue(forKey: alarm.id)
+            stored.removeValue(forKey: alarm.id)
+            saveAlarmKitInfo(Array(stored.values))
+        }
+
+        var firstError: Error?
+        var blockedDates: Set<Date> = []
+        // Confirmed/deleted doses must stop alerting even if an unrelated addition fails.
+        // Keep valid future alarms in the daemon throughout every await below.
+        for alarm in alarms where alarm.id != Self.alarmKitTestID {
+            let target = alarm.scheduledDate.flatMap { targets[$0] }
+            let info = stored[alarm.id]
+            let obsolete = target == nil || info.map {
+                $0.title != target?.title || $0.body != target?.body || $0.scheduledDate != alarm.scheduledDate
+            } == true
+            guard obsolete else { continue }
+            do { try cancel(alarm) }
+            catch {
+                if firstError == nil { firstError = error }
+                if let date = alarm.scheduledDate { blockedDates.insert(date) }
+            }
+        }
+
+        for group in alarmGroups.sorted(by: { $0.scheduledDate < $1.scheduledDate }) {
+            try checkSchedulingAllowed()
+            guard !blockedDates.contains(group.scheduledDate) else { continue }
+            do {
                 let soundName = try await soundName(for: AlarmSpeechContent(group: group))
                 try checkSchedulingAllowed()
+                let content = Self.content(for: group)
+                let atDate = remaining.values.filter { $0.id != Self.alarmKitTestID && $0.scheduledDate == group.scheduledDate }
+                let unchanged = atDate.first { alarm in
+                    guard let info = stored[alarm.id] else { return false }
+                    return info.scheduledDate == group.scheduledDate && info.title == content.title && info.body == content.body
+                        && (info.soundName ?? Self.doseAlarmSoundName) == soundName
+                }
+                if let unchanged {
+                    for alarm in atDate where alarm.id != unchanged.id { try cancel(alarm) }
+                    continue
+                }
+
                 let info = StoredAlarmKitInfo(
                     id: UUID(), title: content.title, body: content.body, scheduledDate: group.scheduledDate,
                     soundName: soundName
                 )
+                // Persist before the system call: if the process stops after acceptance,
+                // the next pass can still recognize this alarm instead of duplicating it.
+                stored[info.id] = info
+                saveAlarmKitInfo(Array(stored.values))
                 try await alarmClient.schedule(info)
-                scheduledIDs.append(info.id)
+                let added = AlarmKitAlarm(id: info.id, scheduledDate: info.scheduledDate)
+                remaining[info.id] = added
+                // Sound-only changes (or missing local metadata) retain the old alarm
+                // until the replacement exists. Never free capacity by deleting valid alarms.
+                do {
+                    for alarm in atDate { try cancel(alarm) }
+                } catch {
+                    try? cancel(added)
+                    throw error
+                }
                 try checkSchedulingAllowed()
-                storedInfo.append(info)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if firstError == nil { firstError = error }
             }
-        } catch {
-            for id in scheduledIDs { try? alarmClient.cancel(id: id) }
-            saveAlarmKitInfo(preservedTestInfo)
-            throw error
         }
-        saveAlarmKitInfo(storedInfo)
-        return scheduledIDs.count
+        if let firstError { throw firstError }
+        return remaining.values.filter { $0.id != Self.alarmKitTestID }.count
     }
 
     private func scheduleAlarmKitTest(using group: ScheduledDoseAlarmGroup) async throws -> Date {
@@ -483,7 +544,7 @@ protocol AlarmKitScheduling {
 }
 
 @MainActor
-private final class SystemAlarmKitClient: AlarmKitScheduling {
+final class SystemAlarmKitClient: AlarmKitScheduling {
     var isAvailable: Bool {
         if #available(iOS 26.0, *) { return true }
         return false
@@ -564,6 +625,7 @@ private enum AlarmSchedulingError: LocalizedError {
     case alarmKitNotAuthorized
     case invalidAlarmID
     case noUpcomingDosesForTest
+    case duplicateAlarmDate
 
     var errorDescription: String? {
         switch self {
@@ -572,6 +634,7 @@ private enum AlarmSchedulingError: LocalizedError {
         case .alarmKitNotAuthorized: "AlarmKit není povolený v systémovém nastavení."
         case .invalidAlarmID: "Nelze jednoznačně určit zvonící alarm."
         case .noUpcomingDosesForTest: "Pro test nejsou k dispozici žádná nadcházející nepotvrzená podání."
+        case .duplicateAlarmDate: "Plán obsahuje více alarmů pro stejný čas. Stávající alarmy zůstaly zachované."
         }
     }
 }

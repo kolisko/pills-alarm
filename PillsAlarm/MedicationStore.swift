@@ -68,6 +68,10 @@ final class MedicationStore: ObservableObject {
         personalContext != nil
     }
 
+    var hasLoadedAlarmPlans: Bool {
+        loadState == .ready || hasLoadedCloudState
+    }
+
     var activeMember: CareMember? {
         currentOwnedGroupMember
     }
@@ -243,9 +247,9 @@ final class MedicationStore: ObservableObject {
             } else {
                 syncErrorMessage = nil
             }
-            if syncResult.hasDataChanges {
-                NotificationScheduler.shared.rescheduleUpcomingDoses(store: self)
-            }
+            // Retry missing alarms and extend the horizon even when cloud data is unchanged.
+            // Reconciliation leaves matching system alarms untouched.
+            NotificationScheduler.shared.rescheduleUpcomingDoses(store: self)
         } catch {
             AlarmControlDiagnostics.record(.cloudFailed, fields: ["error": AlarmControlDiagnostics.errorCode(error)])
             fail(error)

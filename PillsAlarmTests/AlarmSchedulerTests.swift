@@ -7,6 +7,59 @@ import UIKit
 
 @MainActor
 final class AlarmSchedulerTests: XCTestCase {
+    func testFailedReconciliationPreservesAndFiresRealAlarmKitAlarm() async throws {
+#if targetEnvironment(simulator)
+        guard ProcessInfo.processInfo.environment["PILLCARE_RECONCILIATION_SMOKE_TEST"] == "1",
+              ProcessInfo.processInfo.environment["PILLCARE_ALARM_BENCHMARK"] == "1" else {
+            throw XCTSkip("Opt-in real AlarmKit regression test in an isolated simulator")
+        }
+        guard #available(iOS 26.0, *) else { throw XCTSkip("AlarmKit requires iOS 26") }
+        await NotificationScheduler.shared.waitForPendingOperations()
+        guard try AlarmManager.shared.alarms.isEmpty else { throw XCTSkip("Requires an empty isolated simulator") }
+        let suite = "AlarmReconciliationSmoke.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = FaultInjectingSystemAlarmClient()
+        let scheduler = NotificationScheduler(defaults: defaults, alarmClient: client, removeLegacyNotifications: {})
+        var failure: Error?
+        do {
+            try await scheduler.setAlarmsEnabledAndWait(true) { [] }
+            let soon = makeGroup("Preserved real alarm", at: Date().addingTimeInterval(15))
+            let later = makeGroup("Preserved later alarm", at: soon.scheduledDate.addingTimeInterval(600))
+            let added = makeGroup("Failing addition", at: soon.scheduledDate.addingTimeInterval(1200))
+            try await scheduler.rescheduleAlarmGroups([soon, later]).value
+            let original = try client.alarms()
+            let ringingID = try XCTUnwrap(original.first { $0.scheduledDate == soon.scheduledDate }?.id)
+            let originalIDs = Set(original.map(\.id))
+            client.failNextSchedule = true
+            if case .success = await scheduler.rescheduleAlarmGroups([soon, later, added]).result {
+                XCTFail("Injected failure must be reported")
+            }
+            XCTAssertEqual(Set(try client.alarms().map(\.id)), originalIDs)
+            XCTAssertEqual(scheduler.lastScheduledCount, 2)
+            XCTAssertNotNil(scheduler.lastSchedulingError)
+            let deadline = Date().addingTimeInterval(35)
+            while Date() < deadline, try !client.alarms().contains(where: { $0.id == ringingID && $0.isAlerting }) {
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            XCTAssertTrue(try client.alarms().contains { $0.id == ringingID && $0.isAlerting },
+                          "The unchanged real system alarm must still fire after the failed pass")
+            print("REAL_ALARM_RECONCILIATION: preservedIDs=\(originalIDs.count), alarmAlerting=\(try client.alarms().contains { $0.id == ringingID && $0.isAlerting })")
+            try client.stop(id: ringingID)
+            let survivingIDs = Set(try client.alarms().map(\.id))
+            let restarted = NotificationScheduler(defaults: defaults, alarmClient: client, removeLegacyNotifications: {})
+            try await restarted.rescheduleAlarmGroups([later, added]).value
+            XCTAssertEqual(try client.alarms().count, 2)
+            XCTAssertTrue(survivingIDs.isSubset(of: Set(try client.alarms().map(\.id))))
+        } catch { failure = error }
+        await scheduler.setAlarmsEnabled(false) { [] }
+        XCTAssertTrue(try client.alarms().isEmpty)
+        if let failure { throw failure }
+#else
+        throw XCTSkip("Real AlarmKit regression test is simulator-only")
+#endif
+    }
+
     func testActualBannerTapStopsRealAlarmKitAlarm() async throws {
 #if targetEnvironment(simulator)
         guard ProcessInfo.processInfo.environment["PILLCARE_REAL_BANNER_TEST"] == "1" else {
@@ -253,11 +306,11 @@ final class AlarmSchedulerTests: XCTestCase {
         XCTAssertNil(fixture.defaults.object(forKey: "alarmDeliveryMethod.v1"))
     }
 
-    func testPartialSchedulingFailureCleansUpAndDoesNotFallBack() async {
+    func testPartialSchedulingFailurePreservesSuccessfulAlarmsAndDoesNotFallBack() async {
         let fixture = makeFixture(enabled: true)
         fixture.client.failScheduleAttempt = 2
         _ = await fixture.scheduler.rescheduleAlarmGroups([makeGroup("First"), makeGroup("Second")]).result
-        XCTAssertTrue(fixture.client.records.isEmpty)
+        XCTAssertEqual(fixture.client.records.values.map(\.title), ["Morning: First"])
         XCTAssertTrue(fixture.scheduler.alarmsEnabled)
         XCTAssertEqual(fixture.client.scheduleAttempts, 2)
         XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
@@ -413,7 +466,7 @@ final class AlarmSchedulerTests: XCTestCase {
         XCTAssertEqual(fixture.client.records.values.first?.soundName, NotificationScheduler.doseAlarmSoundName)
     }
 
-    func testSpokenModeStillCancelsAndRecreatesAllAlarmsUsingStableSoundNames() async throws {
+    func testSpokenModePreservesUnchangedAlarmsUsingStableSoundNames() async throws {
         let fixture = makeFixture(enabled: true)
         fixture.scheduler.soundMode = .spoken
         let now = Date()
@@ -425,8 +478,8 @@ final class AlarmSchedulerTests: XCTestCase {
         XCTAssertEqual(names.count, 1)
         XCTAssertEqual(fixture.sounds.contents.first?.lines, ["Jedna tableta Lék."])
         try await fixture.scheduler.rescheduleAlarmGroups([first, second]).value
-        XCTAssertTrue(oldIDs.isDisjoint(with: fixture.client.records.keys))
-        XCTAssertTrue(oldIDs.isSubset(of: Set(fixture.client.cancellationAttempts)))
+        XCTAssertEqual(oldIDs, Set(fixture.client.records.keys))
+        XCTAssertTrue(fixture.client.cancellationAttempts.isEmpty)
         XCTAssertEqual(Set(fixture.client.records.values.compactMap(\.soundName)), names)
 
         var reduced = first
@@ -580,6 +633,281 @@ final class AlarmSchedulerTests: XCTestCase {
         }
     }
 
+    func testMorningConfirmationAndFailedAdditionPreserveExistingEveningAlarm() async throws {
+        let fixture = makeFixture(enabled: true)
+        let morning = makeGroup("Morning", at: Date().addingTimeInterval(600))
+        let evening = makeGroup("Evening", at: morning.scheduledDate.addingTimeInterval(12 * 3600))
+        let tomorrow = makeGroup("Tomorrow", at: morning.scheduledDate.addingTimeInterval(24 * 3600))
+        try await fixture.scheduler.rescheduleAlarmGroups([morning, evening]).value
+        let eveningID = try XCTUnwrap(fixture.client.records.values.first { $0.scheduledDate == evening.scheduledDate }?.id)
+        fixture.client.failScheduleAttempt = fixture.client.scheduleAttempts + 1
+        if case .success = await fixture.scheduler.rescheduleAlarmGroups([evening, tomorrow]).result {
+            XCTFail("The failed addition must remain visible as an error")
+        }
+        XCTAssertEqual(Set(fixture.client.records.keys), [eveningID])
+        XCTAssertFalse(fixture.client.cancellationAttempts.contains(eveningID))
+        XCTAssertTrue(fixture.scheduler.alarmsEnabled)
+        XCTAssertEqual(fixture.scheduler.lastScheduledCount, 1)
+        XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+        let audit = await fixture.scheduler.pendingDoseAlarms()
+        XCTAssertEqual(audit.map(\.id), [eveningID.uuidString])
+    }
+
+    func testFailureAtAnyPositionKeepsOtherAlarmsAndContinuesScheduling() async throws {
+        for failingAddition in 1...3 {
+            let fixture = makeFixture(enabled: true)
+            let base = Date().addingTimeInterval(600)
+            let existing = makeGroup("Existing", at: base)
+            let additions = (1...3).map { makeGroup("New \($0)", at: base.addingTimeInterval(Double($0 * 600))) }
+            try await fixture.scheduler.rescheduleAlarmGroups([existing]).value
+            let existingID = try XCTUnwrap(fixture.client.records.keys.first)
+            fixture.client.failScheduleAttempt = fixture.client.scheduleAttempts + failingAddition
+            _ = await fixture.scheduler.rescheduleAlarmGroups([existing] + additions).result
+            XCTAssertNotNil(fixture.client.records[existingID])
+            XCTAssertEqual(fixture.client.records.count, 3)
+            XCTAssertEqual(fixture.client.scheduleAttempts, 4)
+            XCTAssertEqual(fixture.scheduler.lastScheduledCount, 3)
+            XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+            let successfulIDs = Set(fixture.client.records.keys)
+            fixture.client.failScheduleAttempt = nil
+            try await fixture.scheduler.rescheduleAlarmGroups([existing] + additions).value
+            XCTAssertEqual(fixture.client.records.count, 4)
+            XCTAssertEqual(fixture.client.scheduleAttempts, 5, "Retry only the missing alarm")
+            XCTAssertTrue(successfulIDs.isSubset(of: Set(fixture.client.records.keys)))
+            XCTAssertNil(fixture.scheduler.lastSchedulingError)
+        }
+    }
+
+    func testUnchangedAlarmsNeedNoSystemWritesEvenAtCapacity() async throws {
+        let fixture = makeFixture(enabled: true)
+        let base = Date().addingTimeInterval(600)
+        let groups = (0..<60).map { makeGroup("Dose \($0)", at: base.addingTimeInterval(Double($0 * 600))) }
+        fixture.client.maximumAlarms = 60
+        try await fixture.scheduler.rescheduleAlarmGroups(groups).value
+        let ids = Set(fixture.client.records.keys)
+        try await fixture.scheduler.rescheduleAlarmGroups(groups).value
+        XCTAssertEqual(Set(fixture.client.records.keys), ids)
+        XCTAssertEqual(fixture.client.scheduleAttempts, 60)
+        XCTAssertTrue(fixture.client.cancellationAttempts.isEmpty)
+        let extra = makeGroup("Over capacity", at: base.addingTimeInterval(40_000))
+        _ = await fixture.scheduler.rescheduleAlarmGroups(groups + [extra]).result
+        XCTAssertEqual(Set(fixture.client.records.keys), ids)
+        XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+    }
+
+    func testRestartAfterFailureRetainsSuccessfulAlarmIdentities() async throws {
+        let fixture = makeFixture(enabled: true)
+        let base = Date().addingTimeInterval(600)
+        let groups = (0..<3).map { makeGroup("Dose \($0)", at: base.addingTimeInterval(Double($0 * 600))) }
+        fixture.client.failScheduleAttempt = 2
+        _ = await fixture.scheduler.rescheduleAlarmGroups(groups).result
+        let ids = Set(fixture.client.records.keys)
+        XCTAssertEqual(ids.count, 2)
+        let restarted = NotificationScheduler(defaults: fixture.defaults, alarmClient: fixture.client,
+                                              alarmSounds: fixture.sounds, removeLegacyNotifications: {})
+        fixture.client.failScheduleAttempt = nil
+        try await restarted.rescheduleAlarmGroups(groups).value
+        XCTAssertTrue(ids.isSubset(of: Set(fixture.client.records.keys)))
+        XCTAssertEqual(fixture.client.scheduleAttempts, 4)
+        XCTAssertTrue(fixture.client.cancellationAttempts.isEmpty)
+    }
+
+    func testCancelledPassKeepsValidAlarmsIncludingLateAcceptedAddition() async throws {
+        let fixture = makeFixture(enabled: true)
+        let existing = makeGroup("Existing")
+        let added = makeGroup("Added", at: existing.scheduledDate.addingTimeInterval(600))
+        try await fixture.scheduler.rescheduleAlarmGroups([existing]).value
+        let originalID = try XCTUnwrap(fixture.client.records.keys.first)
+        fixture.client.suspendNextSchedule = true
+        let operation = fixture.scheduler.rescheduleAlarmGroups([existing, added])
+        await waitUntil { fixture.client.waitingSchedule != nil }
+        XCTAssertNotNil(fixture.client.records[originalID], "No gap while awaiting AlarmKit")
+        operation.cancel()
+        fixture.client.resumeSchedule()
+        if case .success = await operation.result { XCTFail("Must return cancellation") }
+        let ids = Set(fixture.client.records.keys)
+        XCTAssertEqual(ids.count, 2)
+        try await fixture.scheduler.rescheduleAlarmGroups([existing, added]).value
+        XCTAssertEqual(Set(fixture.client.records.keys), ids)
+        XCTAssertEqual(fixture.client.scheduleAttempts, 2)
+    }
+
+    func testSystemAcceptanceFollowedByErrorDoesNotDuplicateAlarmOnRetry() async throws {
+        let fixture = makeFixture(enabled: true)
+        let group = makeGroup("Accepted")
+        fixture.client.failAfterSavingAttempt = 1
+        _ = await fixture.scheduler.rescheduleAlarmGroups([group]).result
+        let id = try XCTUnwrap(fixture.client.records.keys.first)
+        let restarted = NotificationScheduler(defaults: fixture.defaults, alarmClient: fixture.client,
+                                              removeLegacyNotifications: {})
+        try await restarted.rescheduleAlarmGroups([group]).value
+        XCTAssertEqual(Set(fixture.client.records.keys), [id])
+        XCTAssertEqual(fixture.client.scheduleAttempts, 1)
+    }
+
+    func testFailedCancellationDoesNotCreateDuplicateOrRemoveUnrelatedAlarm() async throws {
+        let fixture = makeFixture(enabled: true)
+        let first = makeGroup("First")
+        let second = makeGroup("Second", at: first.scheduledDate.addingTimeInterval(600))
+        try await fixture.scheduler.rescheduleAlarmGroups([first, second]).value
+        let firstID = try XCTUnwrap(fixture.client.records.values.first { $0.scheduledDate == first.scheduledDate }?.id)
+        let ids = Set(fixture.client.records.keys)
+        fixture.client.failCancellationIDs = [firstID]
+        var changed = first
+        changed.alarms[0].dose.amount = "2"
+        _ = await fixture.scheduler.rescheduleAlarmGroups([changed, second]).result
+        XCTAssertEqual(Set(fixture.client.records.keys), ids)
+        XCTAssertEqual(fixture.client.scheduleAttempts, 2)
+        XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+        fixture.client.failCancellationIDs = []
+        try await fixture.scheduler.rescheduleAlarmGroups([changed, second]).value
+        XCTAssertEqual(fixture.client.records.count, 2)
+        XCTAssertNil(fixture.client.records[firstID])
+        XCTAssertEqual(Set(fixture.client.records.keys).intersection(ids).count, 1)
+    }
+
+    func testLookupOrAuthorizationFailureLeavesExistingAlarmsAlone() async throws {
+        for lookupFailure in [true, false] {
+            let fixture = makeFixture(enabled: true)
+            let group = makeGroup("Existing")
+            try await fixture.scheduler.rescheduleAlarmGroups([group]).value
+            let ids = Set(fixture.client.records.keys)
+            fixture.client.failAlarmLookup = lookupFailure
+            if !lookupFailure { fixture.client.authorizationStatus = .denied }
+            _ = await fixture.scheduler.rescheduleAlarmGroups([group]).result
+            XCTAssertEqual(Set(fixture.client.records.keys), ids)
+            XCTAssertTrue(fixture.client.cancellationAttempts.isEmpty)
+            XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+        }
+    }
+
+    func testUnavailablePlansCannotEraseAlarmsButExplicitOffStillCan() async throws {
+        let fixture = makeFixture(enabled: true)
+        try await fixture.scheduler.rescheduleAlarmGroups([makeGroup("Existing")]).value
+        let ids = Set(fixture.client.records.keys)
+        let unloadedStore = MedicationStore(defaults: fixture.defaults)
+        XCTAssertFalse(unloadedStore.hasLoadedAlarmPlans)
+        fixture.scheduler.rescheduleUpcomingDoses(store: unloadedStore)
+        await fixture.scheduler.waitForPendingOperations()
+        XCTAssertEqual(Set(fixture.client.records.keys), ids)
+        XCTAssertEqual(fixture.scheduler.lastSchedulingError, AlarmControlError.plansUnavailable.localizedDescription)
+        await fixture.scheduler.setAlarmsEnabled(false, store: unloadedStore)
+        XCTAssertTrue(fixture.client.records.isEmpty)
+    }
+
+    func testEmptyValidPlanRemovesDoseAlarmsButPreservesTestAlarm() async throws {
+        let fixture = makeFixture(enabled: true)
+        let group = makeGroup("Existing")
+        try await fixture.scheduler.rescheduleAlarmGroups([group]).value
+        _ = try await fixture.scheduler.scheduleTestAlarm { [group] }
+        try await fixture.scheduler.rescheduleAlarmGroups([]).value
+        XCTAssertEqual(Set(fixture.client.records.keys), [NotificationScheduler.alarmKitTestID])
+        XCTAssertEqual(fixture.scheduler.lastScheduledCount, 0)
+    }
+
+    func testDuplicateTargetDatesFailBeforeChangingExistingAlarms() async throws {
+        let fixture = makeFixture(enabled: true)
+        let group = makeGroup("Existing")
+        try await fixture.scheduler.rescheduleAlarmGroups([group]).value
+        let ids = Set(fixture.client.records.keys)
+        _ = await fixture.scheduler.rescheduleAlarmGroups([group, group]).result
+        XCTAssertEqual(Set(fixture.client.records.keys), ids)
+        XCTAssertTrue(fixture.client.cancellationAttempts.isEmpty)
+        XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+    }
+
+    func testMissingMetadataAndFailedReplacementKeepExistingAlarms() async throws {
+        let fixture = makeFixture(enabled: true)
+        let first = makeGroup("First")
+        let second = makeGroup("Second", at: first.scheduledDate.addingTimeInterval(600))
+        try await fixture.scheduler.rescheduleAlarmGroups([first, second]).value
+        let firstID = try XCTUnwrap(fixture.client.records.values.first { $0.scheduledDate == first.scheduledDate }?.id)
+        fixture.defaults.removeObject(forKey: "alarmKitScheduledInfo.v1")
+        fixture.client.failScheduleAttempt = 3
+        _ = await fixture.scheduler.rescheduleAlarmGroups([first, second]).result
+        XCTAssertNotNil(fixture.client.records[firstID])
+        XCTAssertEqual(fixture.client.records.count, 2)
+        XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+        fixture.client.failScheduleAttempt = nil
+        try await fixture.scheduler.rescheduleAlarmGroups([first, second]).value
+        XCTAssertEqual(fixture.client.records.count, 2)
+        XCTAssertNil(fixture.scheduler.lastSchedulingError)
+    }
+
+    func testSoundChangeAtCapacityPreservesOldWorkingAlarms() async throws {
+        let fixture = makeFixture(enabled: true)
+        let first = makeGroup("First")
+        let second = makeGroup("Second", at: first.scheduledDate.addingTimeInterval(600))
+        fixture.client.maximumAlarms = 2
+        try await fixture.scheduler.rescheduleAlarmGroups([first, second]).value
+        let ids = Set(fixture.client.records.keys)
+        fixture.scheduler.soundMode = .spoken
+        _ = await fixture.scheduler.rescheduleAlarmGroups([first, second]).result
+        XCTAssertEqual(Set(fixture.client.records.keys), ids)
+        XCTAssertTrue(fixture.client.cancellationAttempts.isEmpty)
+        XCTAssertTrue(fixture.client.records.values.allSatisfy { $0.soundName == NotificationScheduler.doseAlarmSoundName })
+        XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+    }
+
+    func testCancelledSpeechPreparationDoesNotTouchUnchangedAlarm() async throws {
+        let fixture = makeFixture(enabled: true)
+        let group = makeGroup("Existing")
+        try await fixture.scheduler.rescheduleAlarmGroups([group]).value
+        let ids = Set(fixture.client.records.keys)
+        fixture.scheduler.soundMode = .spoken
+        fixture.sounds.suspend = true
+        let operation = fixture.scheduler.rescheduleAlarmGroups([group])
+        await waitUntil { !fixture.sounds.contents.isEmpty }
+        XCTAssertEqual(Set(fixture.client.records.keys), ids)
+        operation.cancel()
+        _ = await operation.result
+        XCTAssertEqual(Set(fixture.client.records.keys), ids)
+        XCTAssertTrue(fixture.client.cancellationAttempts.isEmpty)
+    }
+
+    func testFailedOldSoundCancellationRollsBackOnlyItsReplacement() async throws {
+        let fixture = makeFixture(enabled: true)
+        let group = makeGroup("Existing")
+        try await fixture.scheduler.rescheduleAlarmGroups([group]).value
+        let id = try XCTUnwrap(fixture.client.records.keys.first)
+        fixture.client.failCancellationIDs = [id]
+        fixture.scheduler.soundMode = .spoken
+        _ = await fixture.scheduler.rescheduleAlarmGroups([group]).result
+        XCTAssertEqual(Set(fixture.client.records.keys), [id])
+        XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+    }
+
+    func testChangedDoseIsCancelledEvenWhenItsReplacementFails() async throws {
+        let fixture = makeFixture(enabled: true)
+        let first = makeGroup("Changed dose")
+        let later = makeGroup("Unrelated", at: first.scheduledDate.addingTimeInterval(600))
+        try await fixture.scheduler.rescheduleAlarmGroups([first, later]).value
+        let oldFirstID = try XCTUnwrap(fixture.client.records.values.first { $0.scheduledDate == first.scheduledDate }?.id)
+        let laterID = try XCTUnwrap(fixture.client.records.values.first { $0.scheduledDate == later.scheduledDate }?.id)
+        var changed = first
+        changed.alarms[0].dose.amount = "2"
+        fixture.client.failScheduleAttempt = 3
+        _ = await fixture.scheduler.rescheduleAlarmGroups([changed, later]).result
+        XCTAssertNil(fixture.client.records[oldFirstID], "Never preserve a known outdated dose")
+        XCTAssertEqual(Set(fixture.client.records.keys), [laterID])
+        XCTAssertNotNil(fixture.scheduler.lastSchedulingError)
+    }
+
+    func testRegularSchedulingFailureIsPersistedWithoutControlIntent() async throws {
+        let fixture = makeFixture(enabled: true)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = AlarmDiagnosticJournal(directory: directory)
+        fixture.client.failScheduleAttempt = 1
+        await AlarmControlDiagnostics.$journalOverride.withValue(journal) {
+            _ = await fixture.scheduler.rescheduleAlarmGroups([makeGroup("Private medication")]).result
+        }
+        let snapshot = journal.snapshot()
+        XCTAssertTrue(snapshot.events.contains { $0.stage == .schedulingBegin })
+        XCTAssertTrue(snapshot.events.contains { $0.stage == .schedulingFailed && $0.fields["systemCount"] == "0" })
+        XCTAssertFalse(snapshot.report.contains("Private medication"))
+    }
+
     private func makeFixture(
         enabled: Bool? = nil, legacy: String? = nil, available: Bool = true
     ) -> (scheduler: NotificationScheduler, client: FakeAlarmKitClient, defaults: UserDefaults, cleanup: CleanupSpy, sounds: FakeAlarmSounds) {
@@ -618,6 +946,26 @@ final class AlarmSchedulerTests: XCTestCase {
 }
 
 @MainActor
+private final class FaultInjectingSystemAlarmClient: AlarmKitScheduling {
+    private let system = SystemAlarmKitClient()
+    var failNextSchedule = false
+    var isAvailable: Bool { system.isAvailable }
+    var authorizationStatus: AlarmAuthorizationStatus { system.authorizationStatus }
+    func requestAuthorization() async throws -> Bool { try await system.requestAuthorization() }
+    func alarms() throws -> [AlarmKitAlarm] { try system.alarms() }
+    func stop(id: UUID) throws { try system.stop(id: id) }
+    func cancel(id: UUID) throws { try system.cancel(id: id) }
+    func schedule(_ info: StoredAlarmKitInfo) async throws {
+        if failNextSchedule {
+            failNextSchedule = false
+            throw InjectedError.scheduling
+        }
+        try await system.schedule(info)
+    }
+    private enum InjectedError: Error { case scheduling }
+}
+
+@MainActor
 private final class FakeAlarmSounds: AlarmSoundProviding {
     var contents: [AlarmSpeechContent] = []
     var fail = false
@@ -644,6 +992,8 @@ final class FakeAlarmKitClient: AlarmKitScheduling {
     var failAuthorization = false
     var scheduleAttempts = 0
     var failScheduleAttempt: Int?
+    var failAfterSavingAttempt: Int?
+    var maximumAlarms: Int?
     var records: [UUID: StoredAlarmKitInfo] = [:]
     var cancellationAttempts: [UUID] = []
     var failCancellationIDs: Set<UUID> = []
@@ -675,7 +1025,9 @@ final class FakeAlarmKitClient: AlarmKitScheduling {
             await withCheckedContinuation { waitingSchedule = $0 }
         }
         if scheduleAttempts == failScheduleAttempt { throw TestError.injected }
+        if let maximumAlarms, records[info.id] == nil, records.count >= maximumAlarms { throw TestError.injected }
         records[info.id] = info
+        if scheduleAttempts == failAfterSavingAttempt { throw TestError.injected }
     }
 
     func resumeSchedule() {
