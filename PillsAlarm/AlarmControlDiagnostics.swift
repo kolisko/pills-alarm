@@ -6,6 +6,7 @@ enum AlarmDiagnosticStage: String, Codable, Sendable {
     case authorizationBegin, authorizationEnd, plansBegin, plansWait, plansEnd
     case cloudBegin, cloudAccount, cloudUser, cloudZone, cloudSnapshots, cloudRepair, cloudSubscriptions, cloudEnd, cloudFailed
     case schedulingBegin, schedulingEnd, schedulingFailed, schedulingCancelled
+    case backgroundBegin, backgroundEnd, backgroundExpired
     case stateSaved, controlPublished, controlRead, controlReadFailed
 
     var label: String {
@@ -34,6 +35,9 @@ enum AlarmDiagnosticStage: String, Codable, Sendable {
         case .schedulingEnd: "Operace AlarmKitu dokončena"
         case .schedulingFailed: "Operace AlarmKitu selhala"
         case .schedulingCancelled: "Operace AlarmKitu přerušena"
+        case .backgroundBegin: "Žádost o čas na dokončení operace"
+        case .backgroundEnd: "Čas na dokončení operace uvolněn"
+        case .backgroundExpired: "iOS ukončil čas na dokončení operace"
         case .stateSaved: "Volba alarmů uložena"
         case .controlPublished: "Stav předán ovladači"
         case .controlRead: "Ovladač načetl stav"
@@ -42,7 +46,7 @@ enum AlarmDiagnosticStage: String, Codable, Sendable {
     }
 
     var isFailure: Bool {
-        [.intentFailed, .wrongProcess, .cloudFailed, .schedulingFailed, .controlReadFailed].contains(self)
+        [.intentFailed, .wrongProcess, .cloudFailed, .schedulingFailed, .controlReadFailed, .backgroundExpired].contains(self)
     }
 }
 

@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		E10000000000000000000003 /* BackgroundExecution.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000003; };
+		E10000000000000000000004 /* BackgroundExecutionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000004; };
 		E10000000000000000000001 /* PlanLoadReadiness.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000001; };
 		E10000000000000000000002 /* PlanLoadReadinessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000002; };
 		D10000000000000000000011 /* AlarmControlDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000011; };
@@ -87,6 +89,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		E20000000000000000000003 /* BackgroundExecution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundExecution.swift; sourceTree = "<group>"; };
+		E20000000000000000000004 /* BackgroundExecutionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundExecutionTests.swift; sourceTree = "<group>"; };
 		E20000000000000000000001 /* PlanLoadReadiness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanLoadReadiness.swift; sourceTree = "<group>"; };
 		E20000000000000000000002 /* PlanLoadReadinessTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanLoadReadinessTests.swift; sourceTree = "<group>"; };
 		D20000000000000000000011 /* AlarmControlDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlarmControlDiagnostics.swift; sourceTree = "<group>"; };
@@ -181,6 +185,7 @@
 				D20000000000000000000001 /* AlarmControlState.swift */,
 				D20000000000000000000011 /* AlarmControlDiagnostics.swift */,
 				E20000000000000000000001 /* PlanLoadReadiness.swift */,
+				E20000000000000000000003 /* BackgroundExecution.swift */,
 				D20000000000000000000002 /* SetPillsAlarmsIntent.swift */,
 				A20000000000000000000001 /* PillsAlarmApp.swift */,
 				A20000000000000000000013 /* AppDelegate.swift */,
@@ -235,6 +240,7 @@
 				D20000000000000000000007 /* AlarmControlTests.swift */,
 				D20000000000000000000013 /* AlarmControlDiagnosticsTests.swift */,
 				E20000000000000000000002 /* PlanLoadReadinessTests.swift */,
+				E20000000000000000000004 /* BackgroundExecutionTests.swift */,
 				B20000000000000000000001 /* ConfirmationStateStoreTests.swift */,
 				B20000000000000000000003 /* MedicationDomainStoreTests.swift */,
 				B20000000000000000000004 /* BusinessRulesTests.swift */,
@@ -373,6 +379,7 @@
 			files = (
 				D10000000000000000000011 /* AlarmControlDiagnostics.swift in Sources */,
 				E10000000000000000000001 /* PlanLoadReadiness.swift in Sources */,
+				E10000000000000000000003 /* BackgroundExecution.swift in Sources */,
 				D10000000000000000000013 /* AlarmControlDiagnosticsView.swift in Sources */,
 				D10000000000000000000001 /* AlarmControlState.swift in Sources */,
 				D10000000000000000000002 /* SetPillsAlarmsIntent.swift in Sources */,
@@ -405,6 +412,7 @@
 			files = (
 				D10000000000000000000014 /* AlarmControlDiagnosticsTests.swift in Sources */,
 				E10000000000000000000002 /* PlanLoadReadinessTests.swift in Sources */,
+				E10000000000000000000004 /* BackgroundExecutionTests.swift in Sources */,
 				D10000000000000000000007 /* AlarmControlTests.swift in Sources */,
 				B10000000000000000000001 /* ConfirmationStateStoreTests.swift in Sources */,
 				B10000000000000000000002 /* MedicationDomainStoreTests.swift in Sources */,

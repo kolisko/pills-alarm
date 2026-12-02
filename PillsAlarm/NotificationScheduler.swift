@@ -18,6 +18,7 @@ final class NotificationScheduler: ObservableObject {
     private var alarmStateChangeID = UUID()
     private var stateBeforePendingChange: Bool?
     private let publishControlState: @MainActor (Bool) -> Void
+    private let backgroundExecution: BackgroundExecution
 
     @Published private(set) var lastScheduledCount = 0
     @Published private(set) var lastSchedulingDate: Date?
@@ -56,9 +57,11 @@ final class NotificationScheduler: ObservableObject {
         alarmClient: (any AlarmKitScheduling)? = nil,
         alarmSounds: (any AlarmSoundProviding)? = nil,
         removeLegacyNotifications: (@MainActor () -> Void)? = nil,
+        backgroundExecution: BackgroundExecution = .shared,
         publishControlState: @escaping @MainActor (Bool) -> Void = { _ in }
     ) {
         self.defaults = defaults
+        self.backgroundExecution = backgroundExecution
         self.publishControlState = publishControlState
         let client = alarmClient ?? SystemAlarmKitClient()
         self.alarmClient = client
@@ -300,10 +303,9 @@ final class NotificationScheduler: ObservableObject {
 
         // Cancellation alone cannot stop an AlarmKit call already awaiting its reply.
         // Drain the previous operation before starting replacements or cancelling all alarms.
-        let task = Task { @MainActor in
-            defer {
-                if self.operationID == id { self.isScheduling = false }
-            }
+        let task = backgroundExecution.start(name: "Alarm scheduling", onFinish: {
+            if self.operationID == id { self.isScheduling = false }
+        }) {
             _ = await previous?.result
             try Task.checkCancellation()
             do {

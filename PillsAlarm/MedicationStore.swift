@@ -430,6 +430,12 @@ final class MedicationStore: ObservableObject {
 
     @discardableResult
     func confirm(_ dose: GeneratedDose, status: DoseStatus, note: String = "") async throws -> ConfirmDoseResult {
+        try await BackgroundExecution.shared.run(name: "Confirm dose") {
+            try await self.confirmAndSync(dose, status: status, note: note)
+        }
+    }
+
+    private func confirmAndSync(_ dose: GeneratedDose, status: DoseStatus, note: String) async throws -> ConfirmDoseResult {
         guard let context = context(for: dose) else {
             let error = StoreError.missingCloudWorkspace
             recordSyncError(error)
@@ -440,6 +446,7 @@ final class MedicationStore: ObservableObject {
         defer { endSync() }
 
         do {
+            try Task.checkCancellation()
             let memberId = try await currentConfirmationMemberId(in: context)
             let command = ConfirmDoseUseCase.makeCommand(
                 dose: dose,
@@ -451,10 +458,12 @@ final class MedicationStore: ObservableObject {
             let result = try await ConfirmDoseUseCase.execute(
                 command: command,
                 fetchConfirmation: { eventId in
-                    try await self.cloud.fetchConfirmation(eventId: eventId, groupRecord: context.groupRecord, database: context.database)
+                    try Task.checkCancellation()
+                    return try await self.cloud.fetchConfirmation(eventId: eventId, groupRecord: context.groupRecord, database: context.database)
                 },
                 createIfAbsent: { confirmation in
-                    try await self.cloud.createConfirmationIfAbsent(confirmation, groupRecord: context.groupRecord, database: context.database)
+                    try Task.checkCancellation()
+                    return try await self.cloud.createConfirmationIfAbsent(confirmation, groupRecord: context.groupRecord, database: context.database)
                 }
             )
             upsertConfirmationLocally(result.confirmation, in: context)
@@ -467,6 +476,12 @@ final class MedicationStore: ObservableObject {
     }
 
     func undoConfirmation(for dose: GeneratedDose) async throws {
+        try await BackgroundExecution.shared.run(name: "Undo dose confirmation") {
+            try await self.undoAndSyncConfirmation(for: dose)
+        }
+    }
+
+    private func undoAndSyncConfirmation(for dose: GeneratedDose) async throws {
         guard let context = context(for: dose) else {
             let error = StoreError.missingCloudWorkspace
             recordSyncError(error)
@@ -482,13 +497,16 @@ final class MedicationStore: ObservableObject {
 
             var deletedAnyConfirmation = false
             for eventId in eventIds {
+                try Task.checkCancellation()
                 if try await cloud.fetchConfirmation(eventId: eventId, groupRecord: context.groupRecord, database: context.database) != nil {
+                    try Task.checkCancellation()
                     try await cloud.deleteConfirmation(eventId: eventId, groupRecord: context.groupRecord, database: context.database)
                     deletedAnyConfirmation = true
                 }
             }
 
             if !deletedAnyConfirmation, let existingConfirmation {
+                try Task.checkCancellation()
                 try await cloud.deleteConfirmation(eventId: existingConfirmation.eventId, groupRecord: context.groupRecord, database: context.database)
             }
 
